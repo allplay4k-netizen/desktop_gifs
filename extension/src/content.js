@@ -644,6 +644,32 @@
     else delete att.status.dataset.kind;
   }
 
+  let diagnosticsHost = null;
+  function showDiagnostics(report) {
+    if (diagnosticsHost) diagnosticsHost.remove();
+    diagnosticsHost = document.createElement('div');
+    diagnosticsHost.style.cssText = 'position:fixed;inset:0;z-index:2147483647;';
+    const root = diagnosticsHost.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = `.backdrop{position:fixed;inset:0;background:#000a;display:grid;place-items:center;padding:20px;box-sizing:border-box;font:13px/1.5 Arial,sans-serif;color:#eee}.panel{width:min(900px,100%);max-height:85vh;display:flex;flex-direction:column;background:#202124;border:1px solid #555;border-radius:12px;overflow:hidden}header,.actions{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid #444}h2{font-size:16px;margin:0;flex:1}button{border:1px solid #666;background:#303134;color:#fff;border-radius:6px;padding:7px 11px;cursor:pointer}pre{margin:0;padding:16px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:#d7e3fc}.note{padding:0 16px 12px;color:#aaa}`;
+    const backdrop=document.createElement('div'); backdrop.className='backdrop';
+    const panelEl=document.createElement('section'); panelEl.className='panel';
+    const header=document.createElement('header'); const title=document.createElement('h2');
+    title.textContent='Developer diagnostics — YouTube rejected the GIF comment';
+    const status=document.createElement('span'); status.textContent='HTTP '+(report.httpStatus||'unknown');
+    const close=document.createElement('button'); close.textContent='Close'; close.addEventListener('click',()=>diagnosticsHost.remove());
+    header.append(title,status,close);
+    const actions=document.createElement('div'); actions.className='actions';
+    const copy=document.createElement('button'); copy.textContent='Copy diagnostic report';
+    copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(JSON.stringify(report,null,2));copy.textContent='Copied';}catch(e){copy.textContent='Copy unavailable';}});
+    actions.append(copy);
+    const pre=document.createElement('pre'); pre.textContent=JSON.stringify(report,null,2);
+    const note=document.createElement('div'); note.className='note';
+    note.textContent='Comment text, request headers, cookies, tokens, session data and attestation fields are excluded or redacted. Review the report before sharing it.';
+    panelEl.append(header,actions,pre,note); backdrop.append(panelEl); root.append(style,backdrop);
+    document.documentElement.append(diagnosticsHost);
+  }
+
   async function post(box) {
     const att = attachments.get(box);
     const editor = editorOf(box);
@@ -662,6 +688,7 @@
       else if (msg.type === 'refused') armedAck('refused');
       else if (msg.type === 'seen') seen = true;
       else if (msg.type === 'retrying') setChipStatus(att, `YouTube turned it down. Trying again (${msg.attempt} of ${msg.tries})…`);
+      else if (msg.type === 'diagnostic') showDiagnostics(msg.report);
       else if (msg.type === 'result') settle(msg);
     });
 
