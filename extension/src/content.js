@@ -687,13 +687,13 @@
   }
   function buildDevTools() {
     devHost = document.createElement('div');
-    devHost.style.cssText = 'position:fixed;inset:0 0 0 auto;width:50vw;height:100vh;z-index:2147483647;pointer-events:none;';
+    devHost.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
     const root = devHost.attachShadow({ mode: 'open' });
     const style = document.createElement('style');
     style.textContent = `
-      *{box-sizing:border-box}.toggle{pointer-events:auto;position:absolute;right:14px;top:14px;border:1px solid #777;border-radius:8px;padding:9px 12px;background:#202124;color:#fff;font:600 12px Arial;cursor:pointer;box-shadow:0 2px 12px #0006}
-      .panel{pointer-events:auto;position:absolute;inset:0;background:#17191d;color:#e8eaed;font:12px/1.45 Arial,sans-serif;display:flex;flex-direction:column;border-left:1px solid #555;box-shadow:-8px 0 28px #0005}.panel[hidden]{display:none}
-      header{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid #45484e}h2{font-size:15px;margin:0;flex:1}
+      *{box-sizing:border-box}.toggle{pointer-events:auto;position:fixed;right:14px;top:14px;border:1px solid #777;border-radius:8px;padding:9px 12px;background:#202124;color:#fff;font:600 12px Arial;cursor:pointer;box-shadow:0 2px 12px #0006}
+      .panel{pointer-events:auto;position:fixed;right:0;top:0;width:50vw;height:100vh;min-width:360px;min-height:280px;max-width:92vw;max-height:92vh;resize:both;overflow:hidden;background:#17191d;color:#e8eaed;font:12px/1.45 Arial,sans-serif;display:flex;flex-direction:column;border:1px solid #555;box-shadow:-8px 0 28px #0005}.panel[hidden]{display:none}
+      header{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid #45484e;cursor:move;user-select:none;touch-action:none}h2{font-size:15px;margin:0;flex:1}
       button.action{border:1px solid #62666d;background:#292d33;color:#eee;border-radius:6px;padding:7px 10px;cursor:pointer}
       .hint{padding:8px 12px;color:#aeb4bd;border-bottom:1px solid #45484e}
       .columns{display:grid;grid-template-columns:1fr 1fr;gap:1px;min-height:0;flex:1;background:#45484e}
@@ -710,6 +710,26 @@
     const clear=document.createElement('button'); clear.className='action'; clear.textContent='Clear';
     clear.addEventListener('click',()=>{devEvents=[];renderDevEvents();});
     header.append(title,copy,clear);
+    // Drag the inspector by its header; controls in the header remain clickable.
+    let drag = null;
+    header.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      const r = panel.getBoundingClientRect();
+      drag = { x: e.clientX, y: e.clientY, left: r.left, top: r.top };
+      header.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    header.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const left = Math.max(0, Math.min(innerWidth - panel.offsetWidth, drag.left + e.clientX - drag.x));
+      const top = Math.max(0, Math.min(innerHeight - 48, drag.top + e.clientY - drag.y));
+      panel.style.left = left + 'px';
+      panel.style.top = top + 'px';
+      panel.style.right = 'auto';
+    });
+    const stopDrag = () => { drag = null; };
+    header.addEventListener('pointerup', stopDrag);
+    header.addEventListener('pointercancel', stopDrag);
     const hint=document.createElement('div'); hint.className='hint'; hint.textContent='Live request and response stream for GIF posts. Comment text, request headers, cookies, auth tokens and session credentials are hidden.';
     const columns=document.createElement('div'); columns.className='columns';
     for (const [label,cls] of [['OUTGOING REQUEST','request-stream'],['YOUTUBE RESPONSE','response-stream']]) {
