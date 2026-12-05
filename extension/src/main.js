@@ -50,6 +50,7 @@
 
   // nonce -> { id, ratedG, expires }
   const armed = new Map();
+  let devMode = false;
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const toContent = (msg) => window.postMessage({ gcfy: 'to-content', ...msg }, location.origin);
@@ -58,6 +59,7 @@
     if (e.source !== window || e.origin !== location.origin) return;
     const msg = e.data;
     if (!msg || msg.gcfy !== 'to-main') return;
+    if (msg.type === 'dev-mode') { devMode = msg.enabled === true; return; }
     if (msg.type === 'arm' && /^\d{1,20}$/.test(msg.id) && /^[a-z0-9]{8,32}$/.test(msg.nonce)) {
       if (!hook.live) { toContent({ type: 'refused', nonce: msg.nonce }); return; }
       armed.set(msg.nonce, { id: msg.id, ratedG: msg.ratedG === true, expires: Date.now() + ARM_TTL_MS });
@@ -151,13 +153,29 @@
     let attempt = 0;
     for (;;) {
       attempt++;
+      if (devMode) toContent({ type: 'dev-request', nonce: 'devtools', report: {
+        timestamp: new Date().toISOString(), attempt, method: 'POST',
+        endpoint: /create_comment_reply(\\?|$)/.test(url) ? 'create_comment_reply' : 'create_comment',
+        url: url.split('?')[0],
+        body: redactDiagnostic({ ...body, ...(ownText ? { commentText: '[comment text hidden]' } : {}) }),
+        note: 'Request headers and browser authentication are intentionally hidden.',
+      } });
       try {
         response = await send();
       } catch (e) {
+        if (devMode) toContent({ type: 'dev-response', nonce: 'devtools', report: {
+          timestamp: new Date().toISOString(), attempt, networkError: String(e && e.message || e),
+        } });
         toContent({ type: 'result', nonce, ok: false, error: 'The request could not be sent. Nothing was posted.' });
         throw e;
       }
       verdict = await judge(response);
+      if (devMode) toContent({ type: 'dev-response', nonce: 'devtools', report: {
+        timestamp: new Date().toISOString(), attempt, httpStatus: verdict.httpStatus,
+        apiStatus: verdict.apiStatus, actionStatus: verdict.actionStatus,
+        kind: verdict.kind, message: verdict.message,
+        responseBody: redactDiagnostic(verdict.responseBody),
+      } });
       // A reply with a GIF that is not rated G is blocked the same way, and
       // every time, so only a G one is worth another try.
       if (verdict.kind !== 'blocked' || !entry.ratedG || attempt === tries) break;
