@@ -177,22 +177,23 @@
       : verdict.kind === 'rejected' ? `YouTube rejected this GIF comment (${detail}).${said} Nothing was posted.`
       : `YouTube did not confirm this GIF comment (${detail}).${said} Check the comments before trying again.`;
     if (verdict.kind !== 'posted') {
-      // Enough to tell the cases apart in a bug report, and nothing more: no
-      // comment text, headers, credentials, attestation or response body.
-      // A string, because Chromium's extension error list shows an object as
-      // "[object Object]".
-      console.warn('Desktop GIFs: comment not confirmed', JSON.stringify({
+      const report = {
+        timestamp: new Date().toISOString(),
         endpoint: /create_comment_reply(\?|$)/.test(url) ? 'create_comment_reply' : 'create_comment',
         tenorId: id,
         ratedG: entry.ratedG,
         hasText: !!ownText,
+        requestFields: Object.keys(body || {}).filter((key) => key !== 'commentText'),
         kind: verdict.kind,
         tries: attempt,
         httpStatus: verdict.httpStatus,
         apiStatus: verdict.apiStatus,
         actionStatus: verdict.actionStatus,
         message: verdict.message,
-      }));
+        responseBody: redactDiagnostic(verdict.responseBody),
+      };
+      console.warn('Desktop GIFs: YouTube rejected the GIF comment', JSON.stringify(report));
+      toContent({ type: 'diagnostic', nonce, report });
     }
     toContent({ type: 'result', nonce, ok: verdict.kind === 'posted', error });
     return response;
@@ -219,6 +220,19 @@
       })()] : [];
       return [...own, ...errorActions(action.commandExecutorCommand && action.commandExecutorCommand.commands)];
     });
+  }
+
+  // Sanitize diagnostics so response payloads cannot expose session credentials.
+  function redactDiagnostic(value, depth = 0) {
+    if (depth > 8) return '[truncated: nesting limit]';
+    if (Array.isArray(value)) return value.slice(0, 80).map((v) => redactDiagnostic(v, depth + 1));
+    if (!value || typeof value !== 'object') return typeof value === 'string' ? value.slice(0, 2000) : value;
+    const out = {};
+    for (const [key, item] of Object.entries(value).slice(0, 100)) {
+      out[key] = /(token|authorization|cookie|secret|password|credential|session|attestation|visitor.?data|identity)/i.test(key)
+        ? '[redacted]' : redactDiagnostic(item, depth + 1);
+    }
+    return out;
   }
 
   // Reads YouTube's answer as one kind:
@@ -249,6 +263,7 @@
       apiStatus,
       actionStatus: action && typeof action.status === 'string' ? action.status : null,
       message,
+      responseBody: json,
     };
     const kind = response.ok && action && action.status === 'STATUS_SUCCEEDED' && !errors.length ? 'posted'
       : response.status === 400 && apiStatus === 'INVALID_ARGUMENT' ? 'blocked'
