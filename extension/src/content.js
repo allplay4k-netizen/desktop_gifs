@@ -121,6 +121,9 @@
     if (e.source !== window || e.origin !== location.origin) return;
     const msg = e.data;
     if (!msg || msg.gcfy !== 'to-content' || typeof msg.nonce !== 'string') return;
+    if (msg.nonce === 'devtools' && (msg.type === 'dev-request' || msg.type === 'dev-response')) {
+      addDevEvent(msg.type, msg.report); return;
+    }
     const cb = fromMain.get(msg.nonce);
     if (cb) cb(msg);
   });
@@ -644,31 +647,82 @@
     else delete att.status.dataset.kind;
   }
 
-  let diagnosticsHost = null;
-  function showDiagnostics(report) {
-    if (diagnosticsHost) diagnosticsHost.remove();
-    diagnosticsHost = document.createElement('div');
-    diagnosticsHost.style.cssText = 'position:fixed;inset:0;z-index:2147483647;';
-    const root = diagnosticsHost.attachShadow({ mode: 'open' });
-    const style = document.createElement('style');
-    style.textContent = `.backdrop{position:fixed;inset:0;background:#000a;display:grid;place-items:center;padding:20px;box-sizing:border-box;font:13px/1.5 Arial,sans-serif;color:#eee}.panel{width:min(900px,100%);max-height:85vh;display:flex;flex-direction:column;background:#202124;border:1px solid #555;border-radius:12px;overflow:hidden}header,.actions{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid #444}h2{font-size:16px;margin:0;flex:1}button{border:1px solid #666;background:#303134;color:#fff;border-radius:6px;padding:7px 11px;cursor:pointer}pre{margin:0;padding:16px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;color:#d7e3fc}.note{padding:0 16px 12px;color:#aaa}`;
-    const backdrop=document.createElement('div'); backdrop.className='backdrop';
-    const panelEl=document.createElement('section'); panelEl.className='panel';
-    const header=document.createElement('header'); const title=document.createElement('h2');
-    title.textContent='Developer diagnostics — YouTube rejected the GIF comment';
-    const status=document.createElement('span'); status.textContent='HTTP '+(report.httpStatus||'unknown');
-    const close=document.createElement('button'); close.textContent='Close'; close.addEventListener('click',()=>diagnosticsHost.remove());
-    header.append(title,status,close);
-    const actions=document.createElement('div'); actions.className='actions';
-    const copy=document.createElement('button'); copy.textContent='Copy diagnostic report';
-    copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(JSON.stringify(report,null,2));copy.textContent='Copied';}catch(e){copy.textContent='Copy unavailable';}});
-    actions.append(copy);
-    const pre=document.createElement('pre'); pre.textContent=JSON.stringify(report,null,2);
-    const note=document.createElement('div'); note.className='note';
-    note.textContent='Comment text, request headers, cookies, tokens, session data and attestation fields are excluded or redacted. Review the report before sharing it.';
-    panelEl.append(header,actions,pre,note); backdrop.append(panelEl); root.append(style,backdrop);
-    document.documentElement.append(diagnosticsHost);
+  let devHost = null;
+  let devEnabled = false;
+  let devEvents = [];
+  function addDevEvent(type, report) {
+    devEvents.push({ type, report });
+    if (devEvents.length > 100) devEvents.shift();
+    renderDevEvents();
   }
+  function renderDevEvents() {
+    if (!devHost) return;
+    const root = devHost.shadowRoot;
+    for (const type of ['dev-request','dev-response']) {
+      const stream = root.querySelector(type === 'dev-request' ? '.request-stream' : '.response-stream');
+      stream.replaceChildren();
+      const events = devEvents.filter(e => e.type === type);
+      if (!events.length) {
+        const empty = document.createElement('div'); empty.className = 'empty';
+        empty.textContent = devEnabled ? 'Waiting for a GIF post…' : 'Enable Developer Mode to capture traffic.';
+        stream.append(empty);
+      }
+      for (const event of events) {
+        const card = document.createElement('article'); card.className = 'event';
+        const heading = document.createElement('strong');
+        heading.textContent = (type === 'dev-request' ? 'REQUEST' : 'RESPONSE') + ' · attempt ' + event.report.attempt;
+        const pre = document.createElement('pre'); pre.textContent = JSON.stringify(event.report, null, 2);
+        card.append(heading, pre); stream.append(card);
+      }
+    }
+  }
+  function setDevMode(enabled) {
+    devEnabled = enabled;
+    const root = devHost.shadowRoot;
+    root.querySelector('.toggle').textContent = enabled ? 'Developer Mode: ON' : 'Developer Mode: OFF';
+    root.querySelector('.toggle').setAttribute('aria-pressed', String(enabled));
+    root.querySelector('.panel').hidden = !enabled;
+    toMain({ type: 'dev-mode', enabled });
+    renderDevEvents();
+  }
+  function buildDevTools() {
+    devHost = document.createElement('div');
+    devHost.style.cssText = 'position:fixed;inset:0 0 0 auto;width:50vw;height:100vh;z-index:2147483647;pointer-events:none;';
+    const root = devHost.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = `
+      *{box-sizing:border-box}.toggle{pointer-events:auto;position:absolute;right:14px;top:14px;border:1px solid #777;border-radius:8px;padding:9px 12px;background:#202124;color:#fff;font:600 12px Arial;cursor:pointer;box-shadow:0 2px 12px #0006}
+      .panel{pointer-events:auto;position:absolute;inset:0;background:#17191d;color:#e8eaed;font:12px/1.45 Arial,sans-serif;display:flex;flex-direction:column;border-left:1px solid #555;box-shadow:-8px 0 28px #0005}.panel[hidden]{display:none}
+      header{display:flex;align-items:center;gap:8px;padding:12px;border-bottom:1px solid #45484e}h2{font-size:15px;margin:0;flex:1}
+      button.action{border:1px solid #62666d;background:#292d33;color:#eee;border-radius:6px;padding:7px 10px;cursor:pointer}
+      .hint{padding:8px 12px;color:#aeb4bd;border-bottom:1px solid #45484e}
+      .columns{display:grid;grid-template-columns:1fr 1fr;gap:1px;min-height:0;flex:1;background:#45484e}
+      .column{min-width:0;display:flex;flex-direction:column;background:#1d2025}.column h3{font-size:11px;letter-spacing:.06em;margin:0;padding:10px;border-bottom:1px solid #45484e}
+      .stream{overflow:auto;min-height:0;flex:1;padding:8px}.event{margin:0 0 9px;border:1px solid #555;border-radius:6px;overflow:hidden}.event strong{display:block;padding:7px 9px;background:#292d33;color:#9ecbff}
+      pre{margin:0;padding:9px;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.45 Consolas,monospace;color:#e4e8ef}.empty{color:#9299a3;padding:14px}
+    `;
+    const toggle=document.createElement('button'); toggle.className='toggle'; toggle.type='button'; toggle.textContent='Developer Mode: OFF'; toggle.setAttribute('aria-pressed','false');
+    toggle.addEventListener('click',()=>setDevMode(!devEnabled));
+    const panel=document.createElement('section'); panel.className='panel'; panel.hidden=true;
+    const header=document.createElement('header'); const title=document.createElement('h2'); title.textContent='Desktop GIFs · Request inspector';
+    const copy=document.createElement('button'); copy.className='action'; copy.textContent='Copy diagnostic';
+    copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(JSON.stringify({generatedAt:new Date().toISOString(),events:devEvents},null,2));copy.textContent='Copied';}catch(e){copy.textContent='Copy failed';}});
+    const clear=document.createElement('button'); clear.className='action'; clear.textContent='Clear';
+    clear.addEventListener('click',()=>{devEvents=[];renderDevEvents();});
+    header.append(title,copy,clear);
+    const hint=document.createElement('div'); hint.className='hint'; hint.textContent='Live request and response stream for GIF posts. Comment text, request headers, cookies, auth tokens and session credentials are hidden.';
+    const columns=document.createElement('div'); columns.className='columns';
+    for (const [label,cls] of [['OUTGOING REQUEST','request-stream'],['YOUTUBE RESPONSE','response-stream']]) {
+      const col=document.createElement('div'); col.className='column';
+      const h=document.createElement('h3'); h.textContent=label;
+      const stream=document.createElement('div'); stream.className='stream '+cls;
+      col.append(h,stream); columns.append(col);
+    }
+    panel.append(header,hint,columns); root.append(style,toggle,panel);
+    document.documentElement.append(devHost);
+    renderDevEvents();
+  }
+  buildDevTools();
 
   async function post(box) {
     const att = attachments.get(box);
@@ -688,7 +742,6 @@
       else if (msg.type === 'refused') armedAck('refused');
       else if (msg.type === 'seen') seen = true;
       else if (msg.type === 'retrying') setChipStatus(att, `YouTube turned it down. Trying again (${msg.attempt} of ${msg.tries})…`);
-      else if (msg.type === 'diagnostic') showDiagnostics(msg.report);
       else if (msg.type === 'result') settle(msg);
     });
 
