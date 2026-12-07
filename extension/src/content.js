@@ -722,7 +722,7 @@
     header.addEventListener('pointermove', (e) => {
       if (!drag) return;
       const left = Math.max(0, Math.min(innerWidth - panel.offsetWidth, drag.left + e.clientX - drag.x));
-      const top = Math.max(0, Math.min(innerHeight - 48, drag.top + e.clientY - drag.y));
+      const top = Math.max(0, Math.min(innerHeight - panel.offsetHeight, drag.top + e.clientY - drag.y));
       panel.style.left = left + 'px';
       panel.style.top = top + 'px';
       panel.style.right = 'auto';
@@ -730,6 +730,16 @@
     const stopDrag = () => { drag = null; };
     header.addEventListener('pointerup', stopDrag);
     header.addEventListener('pointercancel', stopDrag);
+    // Keep the entire inspector reachable when it is resized or the viewport changes.
+    const keepPanelVisible = () => {
+      const r = panel.getBoundingClientRect();
+      const left = Math.max(0, Math.min(innerWidth - r.width, r.left));
+      const top = Math.max(0, Math.min(innerHeight - r.height, r.top));
+      if (left !== r.left) { panel.style.left = left + 'px'; panel.style.right = 'auto'; }
+      if (top !== r.top) panel.style.top = top + 'px';
+    };
+    new ResizeObserver(keepPanelVisible).observe(panel);
+    window.addEventListener('resize', keepPanelVisible);
     const hint=document.createElement('div'); hint.className='hint'; hint.textContent='Live request and response stream for GIF posts. Comment text, request headers, cookies, auth tokens and session credentials are hidden.';
     const columns=document.createElement('div'); columns.className='columns';
     for (const [label,cls] of [['OUTGOING REQUEST','request-stream'],['YOUTUBE RESPONSE','response-stream']]) {
