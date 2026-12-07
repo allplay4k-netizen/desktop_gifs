@@ -155,16 +155,17 @@
       attempt++;
       if (devMode) toContent({ type: 'dev-request', nonce: 'devtools', report: {
         timestamp: new Date().toISOString(), attempt, method: 'POST',
-        endpoint: /create_comment_reply(\\?|$)/.test(url) ? 'create_comment_reply' : 'create_comment',
+        endpoint: /create_comment_reply(\?|$)/.test(url) ? 'create_comment_reply' : 'create_comment',
         url: url.split('?')[0],
-        body: redactDiagnostic({ ...body, ...(ownText ? { commentText: '[comment text hidden]' } : {}) }),
+        requestFields: Object.keys(body || {}).filter((key) => key !== 'commentText'),
+        tenorId: id, hasText: !!ownText,
         note: 'Request headers and browser authentication are intentionally hidden.',
       } });
       try {
         response = await send();
       } catch (e) {
         if (devMode) toContent({ type: 'dev-response', nonce: 'devtools', report: {
-          timestamp: new Date().toISOString(), attempt, networkError: String(e && e.message || e),
+          timestamp: new Date().toISOString(), attempt, networkError: 'Request failed before YouTube returned a response.',
         } });
         toContent({ type: 'result', nonce, ok: false, error: 'The request could not be sent. Nothing was posted.' });
         throw e;
@@ -173,8 +174,7 @@
       if (devMode) toContent({ type: 'dev-response', nonce: 'devtools', report: {
         timestamp: new Date().toISOString(), attempt, httpStatus: verdict.httpStatus,
         apiStatus: verdict.apiStatus, actionStatus: verdict.actionStatus,
-        kind: verdict.kind, message: verdict.message,
-        responseBody: redactDiagnostic(verdict.responseBody),
+        kind: verdict.kind,
       } });
       // A reply with a GIF that is not rated G is blocked the same way, and
       // every time, so only a G one is worth another try.
@@ -207,8 +207,6 @@
         httpStatus: verdict.httpStatus,
         apiStatus: verdict.apiStatus,
         actionStatus: verdict.actionStatus,
-        message: verdict.message,
-        responseBody: redactDiagnostic(verdict.responseBody),
       };
       console.warn('Desktop GIFs: YouTube rejected the GIF comment', JSON.stringify(report));
       toContent({ type: 'diagnostic', nonce, report });
@@ -238,19 +236,6 @@
       })()] : [];
       return [...own, ...errorActions(action.commandExecutorCommand && action.commandExecutorCommand.commands)];
     });
-  }
-
-  // Sanitize diagnostics so response payloads cannot expose session credentials.
-  function redactDiagnostic(value, depth = 0) {
-    if (depth > 8) return '[truncated: nesting limit]';
-    if (Array.isArray(value)) return value.slice(0, 80).map((v) => redactDiagnostic(v, depth + 1));
-    if (!value || typeof value !== 'object') return typeof value === 'string' ? value.slice(0, 2000) : value;
-    const out = {};
-    for (const [key, item] of Object.entries(value).slice(0, 100)) {
-      out[key] = /(token|authorization|cookie|secret|password|credential|session|attestation|visitor.?data|identity)/i.test(key)
-        ? '[redacted]' : redactDiagnostic(item, depth + 1);
-    }
-    return out;
   }
 
   // Reads YouTube's answer as one kind:
