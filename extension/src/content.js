@@ -206,6 +206,7 @@
     }
   }, { once: true });
 
+  // Retire any older copy before removing leftover buttons/pickers.
   document.dispatchEvent(new CustomEvent(TAKEOVER));
   hsTrace('lifecycle:boot', { url: location.href });
 
@@ -387,8 +388,8 @@
   }
 
   function place() {
-    if (!picker.open) return;
-    if (!picker.anchor.isConnected) { closePicker(); return; }
+    if (!picker.open || !picker.host) return;
+    if (!picker.anchor || !picker.anchor.isConnected) { closePicker(); return; }
     const r = picker.anchor.getBoundingClientRect();
     const h = Math.min(PICKER_H, innerHeight - 16);
     picker.els.panel.style.height = `${h}px`;
@@ -408,7 +409,13 @@
     anchor.setAttribute('aria-expanded', 'true');
     picker.els.panel.toggleAttribute('data-dark', document.documentElement.hasAttribute('dark'));
     box.append(picker.host);
-    picker.host.showPopover();
+    try {
+      if (typeof picker.host.showPopover === 'function' && !picker.host.matches(':popover-open')) {
+        picker.host.showPopover();
+      }
+    } catch (err) {
+      hsTrace('picker:showPopover_fallback', { error: String(err) });
+    }
     place();
     picker.els.input.focus();
     load(picker.els.input.value);
@@ -420,9 +427,16 @@
     picker.open = false;
     clearTimeout(picker.timer);
     picker.seq++;
-    picker.anchor.setAttribute('aria-expanded', 'false');
-    picker.host.remove();
-    if (picker.anchor.isConnected) picker.anchor.focus();
+    if (picker.anchor) picker.anchor.setAttribute('aria-expanded', 'false');
+    if (picker.host) {
+      try {
+        if (typeof picker.host.hidePopover === 'function' && picker.host.matches(':popover-open')) {
+          picker.host.hidePopover();
+        }
+      } catch (_) {}
+      picker.host.remove();
+    }
+    if (picker.anchor && picker.anchor.isConnected) picker.anchor.focus();
   }
 
   const looksLikeLink = (text) => /^\d{6,20}$/.test(text) || /^(https?:\/\/)?([\w-]+\.)*tenor\.com\//i.test(text);
@@ -529,7 +543,7 @@
     else for (const star of picker.els.grid.querySelectorAll('.star')) setStar(star, picker.gifs[Number(star.dataset.index)]);
   }
 
-  chrome.storage.local.get('favorites').then((items) => useFavorites(items.favorites));
+  chrome.storage.local.get('favorites').then((items) => useFavorites(items.favorites)).catch(() => {});
   const onStorage = (changes, area) => {
     if (area === 'local' && changes.favorites) useFavorites(changes.favorites.newValue);
   };
