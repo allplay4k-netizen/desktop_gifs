@@ -3,17 +3,58 @@
 // hands it to the page-world hook (main.js) by submitting a one-time marker
 // through YouTube's own comment box.
 (() => {
-  // sw.js also injects this file into YouTube tabs that are already open when
-  // the extension is installed, updated or reloaded. Each copy tells the ones
-  // before it to stop, then takes over what they left in the page: their GIF
-  // buttons and picker are replaced, and a GIF attached to a comment box stays
-  // attached. The text in the box belongs to YouTube and is left alone. An
-  // older copy may already be dead (Firefox unloads them), so the new one
-  // cleans up after it either way.
   const TAKEOVER = 'gcfy-takeover';
-  // Sent by a stopped copy when it lets go of a GIF it was still posting.
   const RELEASED = 'gcfy-released';
-  document.dispatchEvent(new CustomEvent(TAKEOVER));
+  const HS_STORAGE_KEY = 'gcfyHandshakeMode';
+
+  let handshakeMode = true;
+  const handshakeLog = [];
+
+  chrome.storage.local.get(HS_STORAGE_KEY).then((res) => {
+    if (typeof res[HS_STORAGE_KEY] === 'boolean') handshakeMode = res[HS_STORAGE_KEY];
+  }).catch(() => {});
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[HS_STORAGE_KEY] && typeof changes[HS_STORAGE_KEY].newValue === 'boolean') {
+      handshakeMode = changes[HS_STORAGE_KEY].newValue;
+      console.info(`[GCFY Handshake Mode] ${handshakeMode ? 'ENABLED' : 'DISABLED'}`);
+    }
+  });
+
+  function hsTrace(phase, detail = {}) {
+    const entry = {
+      t: new Date().toISOString(),
+      relMs: Math.round(performance.now()),
+      phase,
+      ...detail,
+    };
+    handshakeLog.push(entry);
+    if (handshakeLog.length > 500) handshakeLog.shift();
+    if (!handshakeMode) return;
+    console.log(`%c[GCFY HS] ${phase}`, 'color:#3ea6ff;font-weight:600', detail);
+  }
+
+  window.__gcfyHandshake = {
+    enable(on = true) {
+      handshakeMode = Boolean(on);
+      chrome.storage.local.set({ [HS_STORAGE_KEY]: handshakeMode }).catch(() => {});
+      console.info(`[GCFY Handshake Mode] ${handshakeMode ? 'ENABLED' : 'DISABLED'}`);
+    },
+    dump() {
+      console.table(handshakeLog.map(({ t, relMs, phase, ...rest }) => ({
+        t,
+        relMs,
+        phase,
+        nonce: rest.nonce || '',
+        info: JSON.stringify(rest),
+      })));
+      return handshakeLog;
+    },
+    clear() {
+      handshakeLog.length = 0;
+    },
+  };
+
   const life = new AbortController();
   const { signal } = life;
   let retired = false;
@@ -25,9 +66,7 @@
   const SEARCH_DEBOUNCE_MS = 350;
   const ARM_TIMEOUT_MS = 1500;
   const SUBMIT_GRACE_MS = 4000;
-  // Long enough for main.js to try a blocked GIF comment again.
   const RESULT_TIMEOUT_MS = 60000;
-  // How long a post waits for Tenor to rate a GIF picked without a rating.
   const CHECK_TIMEOUT_MS = 5000;
   const NO_FAVORITES = 'No favorites yet. Point at a GIF and click its star.';
 
@@ -82,7 +121,6 @@
       display: flex; align-items: flex-start; gap: 6px;
       scrollbar-gutter: stable;
     }
-    /* Slim rounded scrollbar: a 6px thumb inside a 12px transparent track. */
     .grid::-webkit-scrollbar { width: 12px; }
     .grid::-webkit-scrollbar-track { background: transparent; }
     .grid::-webkit-scrollbar-thumb {
@@ -101,7 +139,6 @@
     .tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
     .tile:hover img { opacity: .82; }
     .tile img { display: block; width: 100%; height: auto; }
-    /* The star is the tile's sibling, not its child: a button cannot hold another button. */
     .cell { position: relative; }
     .star {
       position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 50%;
@@ -115,22 +152,62 @@
 
   const fromMain = new Map(); // nonce -> callback(msg)
 
-  // Not tied to signal: a copy that has been told to stop still hears how a
-  // post it started ends.
   window.addEventListener('message', (e) => {
     if (e.source !== window || e.origin !== location.origin) return;
     const msg = e.data;
     if (!msg || msg.gcfy !== 'to-content' || typeof msg.nonce !== 'string') return;
+    hsTrace('main->content', { nonce: msg.nonce, msg });
     const cb = fromMain.get(msg.nonce);
     if (cb) cb(msg);
+    else hsTrace('main->content:unmatched_nonce', { nonce: msg.nonce, msg });
   });
 
-  const toMain = (msg) => window.postMessage({ gcfy: 'to-main', ...msg }, location.origin);
+  const toMain = (msg) => {
+    hsTrace('content->main', { nonce: msg?.nonce, msg });
+    window.postMessage({ gcfy: 'to-main', ...msg }, location.origin);
+  };
 
   function newNonce() {
     const bytes = crypto.getRandomValues(new Uint8Array(8));
     return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
   }
+
+  // -------------------------------------------------------- lifecycle & adopt
+
+  const attachments = new Map(); // ytd-commentbox -> { gif, chip, status, observer, posting, greyed }
+  let passThrough = false;
+
+  function release(box) {
+    const att = attachments.get(box);
+    if (!att) return;
+    hsTrace('lifecycle:release', { gifId: att.gif?.id });
+    detach(box, true);
+  }
+
+  document.addEventListener(TAKEOVER, () => {
+    if (retired) return;
+    retired = true;
+    hsTrace('lifecycle:retired_by_takeover');
+    life.abort();
+    scanner.disconnect();
+    chrome.storage.onChanged.removeListener(onStorage);
+    if (picker.open) closePicker();
+    for (const [box, att] of attachments.entries()) {
+      if (att.posting) {
+        att.chip.removeAttribute('data-busy');
+        document.addEventListener(RELEASED, () => {
+          if (!attachments.has(box)) attachTo(box, att.gif, {
+            greyed: att.greyed,
+            status: att.status.textContent,
+            kind: att.status.dataset.kind,
+          });
+        }, { once: true });
+      }
+    }
+  }, { once: true });
+
+  document.dispatchEvent(new CustomEvent(TAKEOVER));
+  hsTrace('lifecycle:boot', { url: location.href });
 
   // ------------------------------------------------------------- GIF buttons
 
@@ -162,38 +239,44 @@
     scanQueued = false;
     if (retired) return;
     for (const box of document.querySelectorAll('ytd-commentbox')) addButton(box);
+    adoptChips();
   }
+
   const scanner = new MutationObserver(() => {
-    if (scanQueued) return;
+    if (scanQueued || retired) return;
     scanQueued = true;
     requestAnimationFrame(scan);
   });
   scanner.observe(document.documentElement, { childList: true, subtree: true });
-  // Buttons and a picker left by an older copy, then the comment boxes that
-  // are already there when this file is injected late.
+
   for (const el of document.querySelectorAll('.gcfy-btn, [data-gcfy-picker]')) el.remove();
   scan();
 
   // ------------------------------------------------------------------ picker
 
-  const picker = { open: false, host: null, anchor: null, box: null, els: null, seq: 0, timer: 0, gifs: [], nonce: null, favorites: [], showingFavorites: false, updateAsked: false };
+  const picker = {
+    open: false,
+    host: null,
+    anchor: null,
+    box: null,
+    els: null,
+    seq: 0,
+    timer: 0,
+    gifs: [],
+    nonce: null,
+    favorites: [],
+    showingFavorites: false,
+    updateAsked: false,
+  };
 
   function buildPicker() {
     const host = document.createElement('div');
     host.setAttribute('data-gcfy-picker', '');
-    // The picker is placed inside its comment box, so a click in it counts as
-    // a click inside a reply dialog, which would otherwise close. A manual
-    // popover still draws above the dialog, unclipped by its containers.
     host.setAttribute('popover', 'manual');
-    // Let the picker's own controls handle pointer events, then keep them from
-    // YouTube's handlers. This must not check picker.open: picking a GIF
-    // removes the picker while that same click is still bubbling.
     for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu']) {
       host.addEventListener(type, (e) => e.stopPropagation());
     }
     const root = host.attachShadow({ mode: 'open' });
-    // A <style> element rather than adoptedStyleSheets: Firefox does not let a
-    // content script assign constructed stylesheets to a page's shadow root.
     const style = document.createElement('style');
     style.textContent = PICKER_CSS;
 
@@ -250,7 +333,6 @@
     });
     favTab.addEventListener('click', () => {
       if (picker.showingFavorites) { load(input.value); return; }
-      // A search that is waiting or under way must not replace the favorites.
       clearTimeout(picker.timer);
       picker.seq++;
       setFavoritesView(true);
@@ -269,13 +351,13 @@
       input.focus();
     });
 
+    window.addEventListener('resize', place, { signal });
+    window.addEventListener('scroll', place, { capture: true, passive: true, signal });
+
     picker.host = host;
     picker.els = { panel, input, status, grid, favTab, update, updateText, updateLink };
   }
 
-  // A ZIP-installed extension does not update itself, so the picker says when
-  // a newer release is out, until it is installed or its notice is closed.
-  // Asked once per page; the worker asks GitHub at most once a day.
   async function showUpdate() {
     if (picker.updateAsked) return;
     picker.updateAsked = true;
@@ -285,8 +367,11 @@
         chrome.runtime.sendMessage({ type: 'update' }),
         chrome.storage.local.get('dismissedUpdate'),
       ]);
+      hsTrace('content->sw:update', { reply, dismissedUpdate });
       release = reply && reply.ok && reply.release && reply.release.version !== dismissedUpdate ? reply.release : null;
-    } catch (e) { /* no notice */ }
+    } catch (e) {
+      hsTrace('content->sw:update_error', { error: String(e) });
+    }
     if (!release) return;
     const { update, updateText, updateLink } = picker.els;
     update.dataset.version = release.version;
@@ -347,14 +432,25 @@
     const seq = ++picker.seq;
     setFavoritesView(false);
     setStatus(text ? 'Searching…' : 'Loading…');
+    const payload = !text
+      ? { type: 'featured' }
+      : looksLikeLink(text)
+        ? { type: 'resolve', input: text }
+        : { type: 'search', query: text };
+    hsTrace('content->sw:load', { seq, payload });
     let reply;
     try {
-      reply = await chrome.runtime.sendMessage(
-        !text ? { type: 'featured' } : looksLikeLink(text) ? { type: 'resolve', input: text } : { type: 'search', query: text },
-      );
+      reply = await chrome.runtime.sendMessage(payload);
     } catch (e) {
+      hsTrace('content->sw:load_error', { seq, error: String(e) });
       reply = { ok: false, error: 'The extension was reloaded. Refresh this page.' };
     }
+    hsTrace('sw->content:load', {
+      seq,
+      ok: Boolean(reply && reply.ok),
+      count: Array.isArray(reply?.gifs) ? reply.gifs.length : 0,
+      error: reply?.error || null,
+    });
     if (seq !== picker.seq || !picker.open) return;
     if (!reply || !reply.ok) {
       render([]);
@@ -367,7 +463,6 @@
 
   function render(gifs) {
     picker.gifs = gifs;
-    // Two columns that grow downwards; each GIF goes into the shorter one.
     const cols = [0, 1].map(() => {
       const col = document.createElement('div');
       col.className = 'col';
@@ -382,7 +477,6 @@
       tile.dataset.index = String(i);
       tile.title = gif.title;
       const img = document.createElement('img');
-      // Before src: changing these afterwards loads the GIF again.
       img.referrerPolicy = 'no-referrer';
       img.loading = 'lazy';
       img.src = gif.preview;
@@ -426,8 +520,6 @@
     setStatus(picker.favorites.length ? '' : NO_FAVORITES);
   }
 
-  // Takes the stored list, on load and whenever any tab changes it, so every
-  // tab works on the same list and none writes back an old copy.
   function useFavorites(stored) {
     picker.favorites = (Array.isArray(stored) ? stored : []).filter((g) => g
       && typeof g.id === 'string' && typeof g.title === 'string' && typeof g.preview === 'string'
@@ -443,8 +535,6 @@
   };
   chrome.storage.onChanged.addListener(onStorage);
 
-  // Only writes the list; the change listener above then shows it, here and
-  // in every other tab.
   async function toggleFavorite(gif) {
     const rest = picker.favorites.filter((f) => f.id !== gif.id);
     try {
@@ -463,8 +553,6 @@
     sel.addRange(range);
   }
 
-  // Adds the marker after whatever the user has typed, leaving their text
-  // (and any emoji or mentions in it) as it is.
   function appendMarker(editor, marker) {
     const range = document.createRange();
     range.selectNodeContents(editor);
@@ -501,14 +589,6 @@
 
   // ------------------------------------------------------------- attachments
 
-  // Picking a GIF only attaches it to its comment box. The marker is added when
-  // the user presses YouTube's Comment button, so they can keep editing their
-  // text until then.
-  const attachments = new Map(); // ytd-commentbox -> { gif, chip, status, observer, posting }
-  let passThrough = false;
-
-  // YouTube greys its Comment button out by swapping its style class for a
-  // disabled one: [disabled, enabled], current and older class names.
   const BUTTON_STYLES = [
     ['ytSpecButtonShapeNextDisabled', 'ytSpecButtonShapeNextMono'],
     ['yt-spec-button-shape-next--disabled', 'yt-spec-button-shape-next--mono'],
@@ -525,6 +605,7 @@
     }
     const old = attachments.get(box);
     if (old && old.posting) return;
+    hsTrace('attach:gif', { gifId: gif.id, title: gif.title, contentRating: gif.contentRating });
     attachTo(box, gif);
 
     closePicker();
@@ -534,7 +615,6 @@
     selectRange(editor, range);
   }
 
-  // kept: what an older copy's chip showed, when this copy takes it over.
   function attachTo(box, gif, kept) {
     const footer = box.querySelector('#footer');
     detach(box, false);
@@ -544,7 +624,6 @@
     const frame = document.createElement('div');
     frame.className = 'gcfy-attachment-gif';
     const img = document.createElement('img');
-    // Before src: changing the referrer policy afterwards loads the GIF again.
     img.referrerPolicy = 'no-referrer';
     img.src = gif.preview;
     img.alt = gif.title;
@@ -568,8 +647,6 @@
     chip.append(frame, status);
     footer.before(chip);
 
-    // YouTube disables its Comment button while the text is empty; a comment
-    // that is only a GIF must still be postable.
     const observer = new MutationObserver(() => enableSubmit(box));
     const att = { gif, chip, status, observer, posting: false, greyed: (kept && kept.greyed) || [] };
     attachments.set(box, att);
@@ -580,7 +657,6 @@
     enableSubmit(box);
   }
 
-  // What a newer copy needs to take the chip over.
   function saveChip(att) {
     att.chip.dataset.gcfyGif = JSON.stringify({ gif: att.gif, greyed: att.greyed });
   }
@@ -589,8 +665,6 @@
     && typeof g.preview === 'string' && g.width > 0 && g.height > 0;
   const isStyle = (s) => Array.isArray(s) && s.length === 2 && BUTTON_STYLES.some((b) => b[0] === s[0] && b[1] === s[1]);
 
-  // Takes over the GIFs an older copy attached, except one it is still
-  // posting: that one is handed over (RELEASED) if the post fails.
   function adoptChips() {
     if (retired) return;
     for (const chip of document.querySelectorAll('.gcfy-attachment[data-gcfy-gif]:not([data-busy])')) {
@@ -601,6 +675,7 @@
       const status = chip.querySelector('.gcfy-attachment-status');
       chip.remove();
       if (!box || !box.querySelector('#footer') || !saved || !isGif(saved.gif) || attachments.has(box)) continue;
+      hsTrace('attach:adopted_chip', { gifId: saved.gif.id });
       attachTo(box, saved.gif, {
         greyed: Array.isArray(saved.greyed) ? saved.greyed.filter(isStyle) : [],
         status: status ? status.textContent : '',
@@ -612,8 +687,6 @@
   function enableSubmit(box) {
     const submit = submitOf(box);
     const att = attachments.get(box);
-    // Only a GIF with no text needs this. Once there is text, YouTube's own
-    // checks and its sending state decide whether the button is usable.
     if (!submit || !att || att.posting || editorOf(box)?.textContent.trim()) return;
     if (submit.disabled) submit.disabled = false;
     if (submit.hasAttribute('aria-disabled')) submit.removeAttribute('aria-disabled');
@@ -657,45 +730,60 @@
     let armedAck;
     const armedPromise = new Promise((resolve) => { armedAck = resolve; });
     let seen = false;
+
+    hsTrace('post:start', {
+      nonce,
+      gifId: att.gif.id,
+      initialRating: att.gif.contentRating || null,
+      submitDisabled: Boolean(submit.disabled),
+    });
+
     fromMain.set(nonce, (msg) => {
       if (msg.type === 'armed') armedAck(true);
       else if (msg.type === 'refused') armedAck('refused');
-      else if (msg.type === 'seen') seen = true;
-      else if (msg.type === 'retrying') setChipStatus(att, `YouTube turned it down. Trying again (${msg.attempt} of ${msg.tries})…`);
-      else if (msg.type === 'result') settle(msg);
+      else if (msg.type === 'seen') {
+        seen = true;
+        hsTrace('post:seen_by_main', { nonce });
+      } else if (msg.type === 'retrying') {
+        hsTrace('post:retrying', { nonce, attempt: msg.attempt, tries: msg.tries });
+        setChipStatus(att, `YouTube turned it down. Trying again (${msg.attempt} of ${msg.tries})…`);
+      } else if (msg.type === 'result') {
+        hsTrace('post:result_from_main', { nonce, ok: Boolean(msg.ok), error: msg.error || null });
+        settle(msg);
+      }
     });
 
     att.posting = true;
     att.chip.toggleAttribute('data-busy', true);
     setChipStatus(att, 'Posting…');
     try {
-      // A favorite or a result from Tenor's web pages may have no rating yet.
-      // A GIF Tenor does not rate G is never sent. One whose rating cannot be
-      // read still is, and YouTube decides; main.js just does not retry it.
       let rating = att.gif.contentRating;
       if (rating !== 'G') {
         setChipStatus(att, 'Checking the GIF…');
+        hsTrace('post:check_start', { nonce, gifId: att.gif.id });
         const checked = await Promise.race([
           chrome.runtime.sendMessage({ type: 'check', id: att.gif.id }).catch(() => null),
           sleep(CHECK_TIMEOUT_MS).then(() => null),
         ]);
         const found = checked && checked.ok && Array.isArray(checked.gifs) && checked.gifs.find((g) => g.id === att.gif.id);
         rating = found ? found.contentRating : null;
+        hsTrace('post:check_done', { nonce, checkedOk: Boolean(checked && checked.ok), rating });
         if (rating && rating !== 'G') {
           setChipStatus(att, `YouTube only takes GIFs that Tenor rates G. This one is rated ${rating}. Nothing was posted.`, 'error');
           return;
         }
-        // A reply dialog can be closed while Tenor answers.
         if (!box.isConnected || !editor.getClientRects().length) {
+          hsTrace('post:aborted_box_closed_after_check', { nonce });
           setChipStatus(att, 'The comment box was closed. Open it and try again.', 'error');
           return;
         }
         setChipStatus(att, 'Posting…');
       }
+
       toMain({ type: 'arm', id: att.gif.id, ratedG: rating === 'G', nonce });
-      // Without the page hook the marker would be posted as plain text, so
-      // nothing is typed into the box until the hook has answered.
       const armed = await Promise.race([armedPromise, sleep(ARM_TIMEOUT_MS).then(() => false)]);
+      hsTrace('post:armed_wait_done', { nonce, armed });
+
       if (armed !== true) {
         setChipStatus(att, armed === 'refused'
           ? 'Not ready in this tab yet. Try again in a few seconds, or refresh this page.'
@@ -703,6 +791,7 @@
         return;
       }
       if (!box.isConnected || !editor.getClientRects().length) {
+        hsTrace('post:disarm_box_closed', { nonce });
         toMain({ type: 'disarm', nonce });
         setChipStatus(att, 'The comment box was closed. Open it and try again.', 'error');
         return;
@@ -710,17 +799,27 @@
 
       appendMarker(editor, marker);
       for (let i = 0; i < 20 && submit.disabled; i++) await sleep(50);
+      hsTrace('post:before_submit_click', {
+        nonce,
+        marker,
+        submitDisabled: Boolean(submit.disabled),
+        editorText: editor.textContent,
+      });
       passThrough = true;
       try { submit.click(); } finally { passThrough = false; }
+      hsTrace('post:after_submit_click', { nonce });
 
       let result = await Promise.race([settled, sleep(SUBMIT_GRACE_MS).then(() => null)]);
-      if (!result && seen) result = await Promise.race([settled, sleep(RESULT_TIMEOUT_MS).then(() => null)]);
+      if (!result && seen) {
+        hsTrace('post:waiting_extended_result', { nonce, timeoutMs: RESULT_TIMEOUT_MS });
+        result = await Promise.race([settled, sleep(RESULT_TIMEOUT_MS).then(() => null)]);
+      }
+      hsTrace('post:settled', { nonce, seen, result });
 
       if (result && result.ok) {
         detach(box, false);
         return;
       }
-      // Failed or never sent: take the marker back out of the box.
       toMain({ type: 'disarm', nonce });
       if (editor.isConnected) removeMarker(editor, marker);
       setChipStatus(att, (result && result.error) || 'The GIF was not sent. Nothing was posted.', 'error');
@@ -739,98 +838,21 @@
 
   const boxIn = (path) => path.find((n) => n.localName === 'ytd-commentbox');
 
-  // Capture phase on window, ahead of YouTube's own handlers: pressing Comment
-  // in a box with a GIF attached posts the GIF instead.
   window.addEventListener('click', (e) => {
     if (passThrough) return;
     const path = e.composedPath();
     const box = boxIn(path);
     if (!box || !attachments.has(box)) return;
     const submit = box.querySelector('#submit-button');
-    const cancel = box.querySelector('#cancel-button');
     if (submit && path.includes(submit)) {
+      hsTrace('capture_click:intercept_submit', {
+        gifId: attachments.get(box)?.gif?.id,
+        alreadyPosting: Boolean(attachments.get(box)?.posting),
+        editorText: editorOf(box)?.textContent,
+      });
       e.preventDefault();
-      e.stopImmediatePropagation();
+      e.stopPropagation();
       post(box);
-    } else if (cancel && path.includes(cancel) && !attachments.get(box).posting) {
-      detach(box, false);
     }
   }, { capture: true, signal });
-
-  window.addEventListener('keydown', (e) => {
-    // The picker sits inside the comment box; Ctrl+Enter in its search field
-    // must not post the GIF already attached to that box.
-    if (inPicker(e)) return;
-    if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey)) return;
-    const box = boxIn(e.composedPath());
-    if (!box || !attachments.has(box)) return;
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    post(box);
-  }, { capture: true, signal });
-
-  // ------------------------------------------------------- page interactions
-
-  const inPicker = (e) => picker.open && e.composedPath().includes(picker.host);
-
-  // Registered at document_start in the capture phase, ahead of YouTube's own
-  // handlers, so typing in the search field does not trigger player shortcuts
-  // and scrolling the grid does not flip to the next Short.
-  for (const type of ['keydown', 'keyup', 'keypress']) {
-    window.addEventListener(type, (e) => {
-      if (!inPicker(e)) return;
-      e.stopImmediatePropagation();
-      if (type !== 'keydown') return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        closePicker();
-      } else if (e.key === 'Enter' && e.composedPath()[0] === picker.els.input && picker.gifs.length === 1) {
-        e.preventDefault();
-        attach(picker.gifs[0]);
-      }
-    }, { capture: true, signal });
-  }
-  window.addEventListener('wheel', (e) => { if (inPicker(e)) e.stopImmediatePropagation(); }, { capture: true, passive: true, signal });
-
-  window.addEventListener('pointerdown', (e) => {
-    if (!picker.open) return;
-    const path = e.composedPath();
-    if (!path.includes(picker.host) && !path.includes(picker.anchor)) closePicker();
-  }, { capture: true, signal });
-
-  let placeQueued = false;
-  const queuePlace = () => {
-    if (!picker.open || placeQueued) return;
-    placeQueued = true;
-    requestAnimationFrame(() => { placeQueued = false; place(); });
-  };
-  window.addEventListener('scroll', queuePlace, { capture: true, passive: true, signal });
-  window.addEventListener('resize', queuePlace, { passive: true, signal });
-  window.addEventListener('yt-navigate-start', () => {
-    closePicker();
-    for (const [box, att] of attachments) if (!att.posting) detach(box, false);
-  }, { signal });
-
-  // ---------------------------------------------------------------- handover
-
-  // Lets go of a GIF without removing it, for the copy that comes next.
-  function release(box) {
-    const att = attachments.get(box);
-    if (!att) return;
-    attachments.delete(box);
-    att.observer.disconnect();
-  }
-
-  function retire() {
-    retired = true;
-    life.abort();
-    scanner.disconnect();
-    try { chrome.storage.onChanged.removeListener(onStorage); } catch (e) { /* this copy's extension is gone */ }
-    closePicker();
-    for (const [box, att] of attachments) if (!att.posting) release(box);
-  }
-
-  document.addEventListener(TAKEOVER, retire, { signal });
-  document.addEventListener(RELEASED, adoptChips, { signal });
-  adoptChips();
 })();
